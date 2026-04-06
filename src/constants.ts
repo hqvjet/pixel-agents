@@ -30,6 +30,8 @@ export const GLOBAL_KEY_WATCH_ALL_SESSIONS = 'pixel-agents.watchAllSessions';
 // ── Display Truncation ──────────────────────────────────────
 export const BASH_COMMAND_DISPLAY_MAX_LENGTH = 30;
 export const TASK_DESCRIPTION_DISPLAY_MAX_LENGTH = 40;
+export const SESSION_SNIPPET_SIZE = 4096;
+export const SESSION_SNIPPET_LABEL_MAX = 80;
 
 // ── User-Level Layout Persistence ─────────────────────────────
 export const LAYOUT_FILE_DIR = '.pixel-agents';

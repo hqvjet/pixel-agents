@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import * as fsp from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
@@ -6,6 +7,7 @@ import * as vscode from 'vscode';
 import {
   getProjectDirPath,
   launchNewTerminal,
+  listSessionsForProject,
   persistAgents,
   removeAgent,
   restoreAgents,
@@ -120,6 +122,7 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
           this.persistAgents,
           message.folderPath as string | undefined,
           message.bypassPermissions as boolean | undefined,
+          message.sessionId as string | undefined,
         );
       } else if (message.type === 'focusAgent') {
         const agent = this.agents.get(message.id);
@@ -417,6 +420,12 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
           }
         })();
         sendExistingAgents(this.agents, this.context, this.webview);
+      } else if (message.type === 'requestSessions') {
+        const sessions = await listSessionsForProject(
+          this.agents,
+          message.folderPath as string | undefined,
+        );
+        this.webview?.postMessage({ type: 'sessionsLoaded', sessions });
       } else if (message.type === 'requestDiagnostics') {
         // Send connection diagnostics for all agents to the Debug View
         const diagnostics: Array<Record<string, unknown>> = [];
@@ -424,16 +433,23 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
           let jsonlExists = false;
           let fileSize = 0;
           try {
-            const stat = fs.statSync(agent.jsonlFile);
+            const fileStat = await fsp.stat(agent.jsonlFile);
             jsonlExists = true;
-            fileSize = stat.size;
+            fileSize = fileStat.size;
           } catch {
             /* file doesn't exist */
+          }
+          let projectDirExists = false;
+          try {
+            await fsp.access(agent.projectDir);
+            projectDirExists = true;
+          } catch {
+            /* dir doesn't exist */
           }
           diagnostics.push({
             id: agent.id,
             projectDir: agent.projectDir,
-            projectDirExists: fs.existsSync(agent.projectDir),
+            projectDirExists,
             jsonlFile: agent.jsonlFile,
             jsonlExists,
             fileSize,
@@ -445,7 +461,14 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
         this.webview?.postMessage({ type: 'agentDiagnostics', agents: diagnostics });
       } else if (message.type === 'openSessionsFolder') {
         const projectDir = getProjectDirPath();
-        if (projectDir && fs.existsSync(projectDir)) {
+        let dirExists = false;
+        try {
+          await fsp.access(projectDir);
+          dirExists = true;
+        } catch {
+          /* dir doesn't exist */
+        }
+        if (projectDir && dirExists) {
           vscode.env.openExternal(vscode.Uri.file(projectDir));
         }
       } else if (message.type === 'exportLayout') {
@@ -459,7 +482,7 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
           defaultUri: vscode.Uri.file(path.join(os.homedir(), 'pixel-agents-layout.json')),
         });
         if (uri) {
-          fs.writeFileSync(uri.fsPath, JSON.stringify(layout, null, 2), 'utf-8');
+          await fsp.writeFile(uri.fsPath, JSON.stringify(layout, null, 2), 'utf-8');
           vscode.window.showInformationMessage('Pixel Agents: Layout exported successfully.');
         }
       } else if (message.type === 'addExternalAssetDirectory') {
@@ -501,7 +524,7 @@ export class PixelAgentsViewProvider implements vscode.WebviewViewProvider {
         });
         if (!uris || uris.length === 0) return;
         try {
-          const raw = fs.readFileSync(uris[0].fsPath, 'utf-8');
+          const raw = await fsp.readFile(uris[0].fsPath, 'utf-8');
           const imported = JSON.parse(raw) as Record<string, unknown>;
           if (imported.version !== 1 || !Array.isArray(imported.tiles)) {
             vscode.window.showErrorMessage('Pixel Agents: Invalid layout file.');
