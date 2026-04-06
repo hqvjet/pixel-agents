@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import * as fsp from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
@@ -14,8 +15,14 @@ import {
   GLOBAL_SCAN_ACTIVE_MAX_AGE_MS,
   GLOBAL_SCAN_ACTIVE_MIN_SIZE,
   PROJECT_SCAN_INTERVAL_MS,
+  TEXT_IDLE_DELAY_MS,
 } from './constants.js';
-import { cancelPermissionTimer, cancelWaitingTimer, clearAgentActivity } from './timerManager.js';
+import {
+  cancelPermissionTimer,
+  cancelWaitingTimer,
+  clearAgentActivity,
+  startWaitingTimer,
+} from './timerManager.js';
 import { processTranscriptLine } from './transcriptParser.js';
 import type { AgentState } from './types.js';
 
@@ -60,14 +67,22 @@ export function startFileWatching(
   // fs.watch is unreliable on macOS/WSL2 and the redundancy created 3 timers per
   // agent doing synchronous I/O. The manual poll at 500ms is fast enough for a
   // pixel art visualization and works everywhere.
-  const interval = setInterval(() => {
+  //
+  // All file I/O is async to avoid blocking the Extension Host event loop, which
+  // is shared with all other extensions (including Claude Code).
+  const interval = setInterval(async () => {
     if (!agents.has(agentId)) {
       clearInterval(interval);
       return;
     }
     const agent = agents.get(agentId)!;
     const prevOffset = agent.fileOffset;
-    readNewLines(agentId, agents, waitingTimers, permissionTimers, webview);
+
+    try {
+      await readNewLines(agentId, agents, waitingTimers, permissionTimers, webview);
+    } catch (e) {
+      console.log(`[Pixel Agents] Poll error for agent ${agentId}: ${e}`);
+    }
 
     // Per-agent /clear detection: when this INTERNAL agent's file is idle AND
     // terminal focused AND no external agents exist. The !hasExternalAgents guard
@@ -85,8 +100,8 @@ export function startFileWatching(
     ) {
       const deps = clearDetectionDeps;
       try {
-        const dirFiles = fs
-          .readdirSync(deps.projectDir)
+        const dirEntries = await fsp.readdir(deps.projectDir);
+        const dirFiles = dirEntries
           .filter((f) => f.endsWith('.jsonl'))
           .map((f) => path.join(deps.projectDir, f));
         // Find the first untracked, non-dismissed file NOT already in knownJsonlFiles.
@@ -110,10 +125,13 @@ export function startFileWatching(
           // sessions. "/clear</command-name>" is specific to /clear (~1.5KB in file).
           try {
             const buf = Buffer.alloc(8192);
-            const fd = fs.openSync(file, 'r');
-            const bytesRead = fs.readSync(fd, buf, 0, 8192, 0);
-            fs.closeSync(fd);
-            if (!buf.toString('utf-8', 0, bytesRead).includes('/clear</command-name>')) continue;
+            const fh = await fsp.open(file, 'r');
+            try {
+              await fh.read(buf, 0, 8192, 0);
+            } finally {
+              await fh.close();
+            }
+            if (!buf.toString('utf-8', 0, 8192).includes('/clear</command-name>')) continue;
           } catch {
             continue;
           }
@@ -143,27 +161,30 @@ export function startFileWatching(
   pollingTimers.set(agentId, interval);
 }
 
-export function readNewLines(
+export async function readNewLines(
   agentId: number,
   agents: Map<number, AgentState>,
   waitingTimers: Map<number, ReturnType<typeof setTimeout>>,
   permissionTimers: Map<number, ReturnType<typeof setTimeout>>,
   webview: vscode.Webview | undefined,
-): void {
+): Promise<void> {
   const agent = agents.get(agentId);
   if (!agent) return;
   try {
-    const stat = fs.statSync(agent.jsonlFile);
-    if (stat.size <= agent.fileOffset) return;
+    const s = await fsp.stat(agent.jsonlFile);
+    if (s.size <= agent.fileOffset) return;
 
     // Cap single read at 64KB to prevent blocking on massive JSONL dumps.
     // Remaining data will be picked up on the next poll cycle.
     const MAX_READ_BYTES = 65536;
-    const bytesToRead = Math.min(stat.size - agent.fileOffset, MAX_READ_BYTES);
+    const bytesToRead = Math.min(s.size - agent.fileOffset, MAX_READ_BYTES);
     const buf = Buffer.alloc(bytesToRead);
-    const fd = fs.openSync(agent.jsonlFile, 'r');
-    fs.readSync(fd, buf, 0, buf.length, agent.fileOffset);
-    fs.closeSync(fd);
+    const fh = await fsp.open(agent.jsonlFile, 'r');
+    try {
+      await fh.read(buf, 0, buf.length, agent.fileOffset);
+    } finally {
+      await fh.close();
+    }
     agent.fileOffset += bytesToRead;
 
     const text = agent.lineBuffer + buf.toString('utf-8');
@@ -172,8 +193,13 @@ export function readNewLines(
 
     const hasLines = lines.some((l) => l.trim());
     if (hasLines) {
-      // New data arriving — cancel timers (data flowing means agent is still active)
-      cancelWaitingTimer(agentId, waitingTimers);
+      // New data arriving — cancel permission timer (data flowing means tool
+      // is actively executing, not stuck on permission). The waiting timer is
+      // managed by processTranscriptLine which cancels it on tool_use, new
+      // user prompts, and turn_duration — NOT here, because non-text JSONL
+      // records (file-history-snapshot, etc.) after the final assistant text
+      // would kill the timer without restarting it, leaving the agent stuck
+      // "active" forever on text-only turns where turn_duration is never emitted.
       cancelPermissionTimer(agentId, permissionTimers);
       if (agent.permissionSent) {
         agent.permissionSent = false;
@@ -184,6 +210,25 @@ export function readNewLines(
     for (const line of lines) {
       if (!line.trim()) continue;
       processTranscriptLine(agentId, line, agents, waitingTimers, permissionTimers, webview);
+    }
+
+    // After processing all lines, ensure the text-idle timer is running when
+    // the agent needs one. This covers:
+    // (1) Non-text records arriving after the final assistant text would have
+    //     previously killed the timer (now fixed above), but if the timer was
+    //     never started (e.g., tool results arrived without trailing text),
+    //     this safety net starts it.
+    // (2) Tools completing without turn_duration being emitted.
+    const agentAfter = agents.get(agentId);
+    if (
+      agentAfter &&
+      hasLines &&
+      !agentAfter.isWaiting &&
+      !agentAfter.hadToolsInTurn &&
+      !waitingTimers.has(agentId) &&
+      agentAfter.linesProcessed > 0
+    ) {
+      startWaitingTimer(agentId, TEXT_IDLE_DELAY_MS, agents, waitingTimers, webview);
     }
   } catch (e) {
     console.log(`[Pixel Agents] Read error for agent ${agentId}: ${e}`);
@@ -233,8 +278,10 @@ export function ensureProjectScan(
   }
 
   // Always seed this directory's files (supports multi-root workspaces).
+  // Seeding uses sync I/O because it runs once at startup during activation,
+  // before any periodic polling starts. This is acceptable since it only runs
+  // once per directory registration.
   try {
-    const now = Date.now();
     const files = fs
       .readdirSync(projectDir)
       .filter((f) => f.endsWith('.jsonl'))
@@ -242,6 +289,7 @@ export function ensureProjectScan(
     for (const f of files) {
       // Seed all files and track mtime. External scanner detects --resume
       // by comparing current mtime to seeded mtime (changed = new writes).
+      // File stays in knownJsonlFiles (safe from per-agent /clear stealing).
       knownJsonlFiles.add(f);
       try {
         const stat = fs.statSync(f);
@@ -259,30 +307,34 @@ export function ensureProjectScan(
 
   // Start the shared timer only once
   if (projectScanTimerRef.current) return;
-  projectScanTimerRef.current = setInterval(() => {
+  projectScanTimerRef.current = setInterval(async () => {
     for (const dir of trackedProjectDirs) {
-      scanForNewJsonlFiles(
-        dir,
-        knownJsonlFiles,
-        activeAgentIdRef,
-        nextAgentIdRef,
-        agents,
-        fileWatchers,
-        pollingTimers,
-        waitingTimers,
-        permissionTimers,
-        webview,
-        persistAgents,
-      );
+      try {
+        await scanForNewJsonlFiles(
+          dir,
+          knownJsonlFiles,
+          activeAgentIdRef,
+          nextAgentIdRef,
+          agents,
+          fileWatchers,
+          pollingTimers,
+          waitingTimers,
+          permissionTimers,
+          webview,
+          persistAgents,
+        );
+      } catch (e) {
+        console.log(`[Pixel Agents] Scan error for ${dir}: ${e}`);
+      }
     }
   }, PROJECT_SCAN_INTERVAL_MS);
 }
 
-function scanForNewJsonlFiles(
+async function scanForNewJsonlFiles(
   projectDir: string,
   knownJsonlFiles: Set<string>,
   activeAgentIdRef: { current: number | null },
-  nextAgentIdRef: { current: number },
+  _nextAgentIdRef: { current: number },
   agents: Map<number, AgentState>,
   fileWatchers: Map<number, fs.FSWatcher>,
   pollingTimers: Map<number, ReturnType<typeof setInterval>>,
@@ -290,16 +342,14 @@ function scanForNewJsonlFiles(
   permissionTimers: Map<number, ReturnType<typeof setTimeout>>,
   webview: vscode.Webview | undefined,
   persistAgents: () => void,
-): void {
-  let files: string[];
+): Promise<void> {
+  let dirEntries: string[];
   try {
-    files = fs
-      .readdirSync(projectDir)
-      .filter((f) => f.endsWith('.jsonl'))
-      .map((f) => path.join(projectDir, f));
+    dirEntries = await fsp.readdir(projectDir);
   } catch {
     return;
   }
+  const files = dirEntries.filter((f) => f.endsWith('.jsonl')).map((f) => path.join(projectDir, f));
 
   for (const file of files) {
     if (knownJsonlFiles.has(file)) continue;
@@ -326,7 +376,7 @@ function scanForNewJsonlFiles(
           activeTerminal,
           file,
           projectDir,
-          nextAgentIdRef,
+          _nextAgentIdRef,
           agents,
           activeAgentIdRef,
           fileWatchers,
@@ -340,20 +390,20 @@ function scanForNewJsonlFiles(
         // No active agent -- scan all terminals (not just the focused one)
         // to find an untracked Claude terminal that may own this JSONL file
         for (const terminal of vscode.window.terminals) {
-          let owned = false;
+          let termOwned = false;
           for (const agent of agents.values()) {
             if (agent.terminalRef === terminal) {
-              owned = true;
+              termOwned = true;
               break;
             }
           }
-          if (!owned) {
+          if (!termOwned) {
             knownJsonlFiles.add(file); // Claimed by terminal adoption
             adoptTerminalForFile(
               terminal,
               file,
               projectDir,
-              nextAgentIdRef,
+              _nextAgentIdRef,
               agents,
               activeAgentIdRef,
               fileWatchers,
@@ -448,6 +498,7 @@ function adoptTerminalForFile(
     permissionTimers,
     webview,
   );
+  // Fire-and-forget initial read (async, errors handled internally)
   readNewLines(id, agents, waitingTimers, permissionTimers, webview);
 }
 
@@ -465,16 +516,11 @@ function adoptExternalSession(
   webview: vscode.Webview | undefined,
   persistAgents: () => void,
   folderName?: string,
+  fileSize?: number,
 ): void {
   const id = nextAgentIdRef.current++;
   // Skip to end of file -- only show live activity going forward, not replay history
-  let fileOffset = 0;
-  try {
-    const stat = fs.statSync(jsonlFile);
-    fileOffset = stat.size;
-  } catch {
-    /* start from beginning if stat fails */
-  }
+  const fileOffset = fileSize ?? 0;
   const agent: AgentState = {
     id,
     terminalRef: undefined,
@@ -516,6 +562,7 @@ function adoptExternalSession(
     permissionTimers,
     webview,
   );
+  // Fire-and-forget initial read (async, errors handled internally)
   readNewLines(id, agents, waitingTimers, permissionTimers, webview);
 }
 
@@ -537,41 +584,49 @@ export function startExternalSessionScanning(
   persistAgents: () => void,
   watchAllSessionsRef?: { current: boolean },
 ): ReturnType<typeof setInterval> {
-  return setInterval(() => {
+  return setInterval(async () => {
     // Scan all tracked project dirs (multi-root workspace support)
     for (const dir of trackedProjectDirs) {
-      scanExternalDir(
-        dir,
-        knownJsonlFiles,
-        nextAgentIdRef,
-        agents,
-        fileWatchers,
-        pollingTimers,
-        waitingTimers,
-        permissionTimers,
-        webview,
-        persistAgents,
-      );
+      try {
+        await scanExternalDir(
+          dir,
+          knownJsonlFiles,
+          nextAgentIdRef,
+          agents,
+          fileWatchers,
+          pollingTimers,
+          waitingTimers,
+          permissionTimers,
+          webview,
+          persistAgents,
+        );
+      } catch (e) {
+        console.log(`[Pixel Agents] External scan error for ${dir}: ${e}`);
+      }
     }
     // If "Watch All Sessions" is ON, also scan all global project dirs
     if (watchAllSessionsRef?.current) {
-      scanGlobalProjectDirs(
-        knownJsonlFiles,
-        nextAgentIdRef,
-        agents,
-        fileWatchers,
-        pollingTimers,
-        waitingTimers,
-        permissionTimers,
-        webview,
-        persistAgents,
-      );
+      try {
+        await scanGlobalProjectDirs(
+          knownJsonlFiles,
+          nextAgentIdRef,
+          agents,
+          fileWatchers,
+          pollingTimers,
+          waitingTimers,
+          permissionTimers,
+          webview,
+          persistAgents,
+        );
+      } catch (e) {
+        console.log(`[Pixel Agents] Global scan error: ${e}`);
+      }
     }
   }, EXTERNAL_SCAN_INTERVAL_MS);
 }
 
 /** Scan a single project dir for external sessions. */
-function scanExternalDir(
+async function scanExternalDir(
   projectDir: string,
   knownJsonlFiles: Set<string>,
   nextAgentIdRef: { current: number },
@@ -582,16 +637,14 @@ function scanExternalDir(
   permissionTimers: Map<number, ReturnType<typeof setTimeout>>,
   webview: vscode.Webview | undefined,
   persistAgents: () => void,
-): void {
-  let files: string[];
+): Promise<void> {
+  let dirEntries: string[];
   try {
-    files = fs
-      .readdirSync(projectDir)
-      .filter((f) => f.endsWith('.jsonl'))
-      .map((f) => path.join(projectDir, f));
+    dirEntries = await fsp.readdir(projectDir);
   } catch {
     return;
   }
+  const files = dirEntries.filter((f) => f.endsWith('.jsonl')).map((f) => path.join(projectDir, f));
 
   const now = Date.now();
 
@@ -602,9 +655,10 @@ function scanExternalDir(
     // File stays in knownJsonlFiles (safe from per-agent /clear stealing).
     const seededMtime = seededMtimes.get(file);
     if (seededMtime !== undefined) {
+      let fileStat: fs.Stats;
       try {
-        const stat = fs.statSync(file);
-        if (stat.mtimeMs <= seededMtime) continue; // No new writes, skip
+        fileStat = await fsp.stat(file);
+        if (fileStat.mtimeMs <= seededMtime) continue; // No new writes, skip
       } catch {
         continue;
       }
@@ -632,6 +686,8 @@ function scanExternalDir(
         permissionTimers,
         webview,
         persistAgents,
+        undefined,
+        fileStat.size,
       );
       continue;
     }
@@ -662,9 +718,10 @@ function scanExternalDir(
     if (tracked) continue;
 
     // Only adopt recently-active files (modified within threshold).
+    let fileStat: fs.Stats;
     try {
-      const stat = fs.statSync(file);
-      if (now - stat.mtimeMs > EXTERNAL_ACTIVE_THRESHOLD_MS) continue;
+      fileStat = await fsp.stat(file);
+      if (now - fileStat.mtimeMs > EXTERNAL_ACTIVE_THRESHOLD_MS) continue;
     } catch {
       continue;
     }
@@ -674,9 +731,14 @@ function scanExternalDir(
     // Second tick: per-agent didn't claim → adopt as new external agent.
     try {
       const buf = Buffer.alloc(8192);
-      const fd = fs.openSync(file, 'r');
-      const bytesRead = fs.readSync(fd, buf, 0, 8192, 0);
-      fs.closeSync(fd);
+      const fh = await fsp.open(file, 'r');
+      let bytesRead = 0;
+      try {
+        const result = await fh.read(buf, 0, 8192, 0);
+        bytesRead = result.bytesRead;
+      } finally {
+        await fh.close();
+      }
       if (buf.toString('utf-8', 0, bytesRead).includes('/clear</command-name>')) {
         if (!pendingClearFiles.has(file)) {
           pendingClearFiles.set(file, now);
@@ -701,6 +763,8 @@ function scanExternalDir(
       permissionTimers,
       webview,
       persistAgents,
+      undefined,
+      fileStat.size,
     );
   }
 }
@@ -712,7 +776,7 @@ function folderNameFromProjectDir(dirName: string): string {
 }
 
 /** Scan ALL ~/.claude/projects/ directories for active sessions (global discovery). */
-function scanGlobalProjectDirs(
+async function scanGlobalProjectDirs(
   knownJsonlFiles: Set<string>,
   nextAgentIdRef: { current: number },
   agents: Map<number, AgentState>,
@@ -722,11 +786,13 @@ function scanGlobalProjectDirs(
   permissionTimers: Map<number, ReturnType<typeof setTimeout>>,
   webview: vscode.Webview | undefined,
   persistAgents: () => void,
-): void {
+): Promise<void> {
   const projectsRoot = path.join(os.homedir(), '.claude', 'projects');
   let dirs: fs.Dirent[];
   try {
-    dirs = fs.readdirSync(projectsRoot, { withFileTypes: true }).filter((d) => d.isDirectory());
+    dirs = (await fsp.readdir(projectsRoot, { withFileTypes: true })).filter((d) =>
+      d.isDirectory(),
+    );
   } catch {
     return;
   }
@@ -737,15 +803,13 @@ function scanGlobalProjectDirs(
     // Skip directories already tracked by workspace scanning
     if (trackedProjectDirs.has(dirPath)) continue;
 
-    let files: string[];
+    let dirEntries: string[];
     try {
-      files = fs
-        .readdirSync(dirPath)
-        .filter((f) => f.endsWith('.jsonl'))
-        .map((f) => path.join(dirPath, f));
+      dirEntries = await fsp.readdir(dirPath);
     } catch {
       continue;
     }
+    const files = dirEntries.filter((f) => f.endsWith('.jsonl')).map((f) => path.join(dirPath, f));
 
     for (const file of files) {
       if (knownJsonlFiles.has(file)) continue;
@@ -758,10 +822,11 @@ function scanGlobalProjectDirs(
       }
       if (tracked) continue;
       // Activity filter: >3KB AND modified within 10 minutes
+      let fileStat: fs.Stats;
       try {
-        const stat = fs.statSync(file);
-        if (stat.size < GLOBAL_SCAN_ACTIVE_MIN_SIZE) continue;
-        if (now - stat.mtimeMs > GLOBAL_SCAN_ACTIVE_MAX_AGE_MS) continue;
+        fileStat = await fsp.stat(file);
+        if (fileStat.size < GLOBAL_SCAN_ACTIVE_MIN_SIZE) continue;
+        if (now - fileStat.mtimeMs > GLOBAL_SCAN_ACTIVE_MAX_AGE_MS) continue;
       } catch {
         continue;
       }
@@ -780,6 +845,7 @@ function scanGlobalProjectDirs(
         webview,
         persistAgents,
         folderName,
+        fileStat.size,
       );
     }
   }
@@ -800,8 +866,7 @@ export function startStaleExternalAgentCheck(
   webview: vscode.Webview | undefined,
   persistAgents: () => void,
 ): ReturnType<typeof setInterval> {
-  return setInterval(() => {
-    const now = Date.now();
+  return setInterval(async () => {
     const toRemove: number[] = [];
 
     for (const [id, agent] of agents) {
@@ -811,7 +876,7 @@ export function startStaleExternalAgentCheck(
       // Inactive external agents stay alive so they can resume when
       // the session continues (e.g., claude --resume).
       try {
-        fs.statSync(agent.jsonlFile);
+        await fsp.stat(agent.jsonlFile);
         // File still exists — keep the agent alive regardless of mtime
       } catch {
         // File deleted — remove agent
@@ -889,5 +954,6 @@ export function reassignAgentToFile(
     permissionTimers,
     webview,
   );
+  // Fire-and-forget initial read (async, errors handled internally)
   readNewLines(agentId, agents, waitingTimers, permissionTimers, webview);
 }

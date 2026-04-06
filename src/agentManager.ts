@@ -1,10 +1,13 @@
 import * as fs from 'fs';
+import * as fsp from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 
 import {
   JSONL_POLL_INTERVAL_MS,
+  SESSION_SNIPPET_LABEL_MAX,
+  SESSION_SNIPPET_SIZE,
   TERMINAL_NAME_PREFIX,
   WORKSPACE_KEY_AGENT_SEATS,
   WORKSPACE_KEY_AGENTS,
@@ -55,6 +58,118 @@ export function getProjectDirPath(cwd?: string): string {
   return projectDir;
 }
 
+export interface SessionEntry {
+  sessionId: string;
+  slug?: string;
+  firstPrompt?: string;
+  startedAt?: string; // ISO timestamp
+  mtimeMs: number;
+  cwd?: string;
+  gitBranch?: string;
+}
+
+export async function listSessionsForProject(
+  agents: Map<number, AgentState>,
+  cwd?: string,
+): Promise<SessionEntry[]> {
+  const projectDir = getProjectDirPath(cwd);
+  try {
+    await fsp.access(projectDir);
+  } catch {
+    return [];
+  }
+
+  // Build set of currently tracked file paths to exclude
+  const activeFiles = new Set<string>();
+  for (const agent of agents.values()) {
+    activeFiles.add(agent.jsonlFile);
+  }
+
+  const entries: SessionEntry[] = [];
+  const dirEntries = await fsp.readdir(projectDir);
+
+  for (const file of dirEntries) {
+    if (!file.endsWith('.jsonl')) continue;
+    const fullPath = path.join(projectDir, file);
+    if (activeFiles.has(fullPath)) continue;
+
+    try {
+      const fileStat = await fsp.stat(fullPath);
+      // Skip empty files
+      if (fileStat.size === 0) continue;
+
+      const buffer = Buffer.alloc(SESSION_SNIPPET_SIZE);
+      const fh = await fsp.open(fullPath, 'r');
+      let bytesRead = 0;
+      try {
+        const result = await fh.read(buffer, 0, SESSION_SNIPPET_SIZE, 0);
+        bytesRead = result.bytesRead;
+      } finally {
+        await fh.close();
+      }
+
+      const content = buffer.toString('utf-8', 0, bytesRead);
+      const lines = content.split('\n');
+
+      let slug: string | undefined;
+      let firstPrompt: string | undefined;
+      let startedAt: string | undefined;
+      let sessionCwd: string | undefined;
+      let gitBranch: string | undefined;
+
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const record = JSON.parse(line);
+          if (record.type === 'user' && record.message?.role === 'user') {
+            slug = record.slug;
+            startedAt = record.timestamp;
+            sessionCwd = record.cwd;
+            gitBranch = record.gitBranch;
+
+            // Extract prompt text
+            const msgContent = record.message.content;
+            if (typeof msgContent === 'string') {
+              firstPrompt = msgContent;
+            } else if (Array.isArray(msgContent)) {
+              const textPart = msgContent.find((p: any) => p.type === 'text');
+              if (textPart) {
+                firstPrompt = textPart.text;
+              }
+            }
+
+            // Truncate prompt
+            if (firstPrompt && firstPrompt.length > SESSION_SNIPPET_LABEL_MAX) {
+              firstPrompt = firstPrompt.substring(0, SESSION_SNIPPET_LABEL_MAX) + '…';
+            }
+
+            // We only care about the very first user prompt
+            break;
+          }
+        } catch {
+          // ignore parse errors for partial lines
+        }
+      }
+
+      entries.push({
+        sessionId: path.basename(file, '.jsonl'),
+        slug,
+        firstPrompt,
+        startedAt,
+        mtimeMs: fileStat.mtimeMs,
+        cwd: sessionCwd,
+        gitBranch,
+      });
+    } catch (err) {
+      console.warn(`[Pixel Agents] Failed to read session file ${file}:`, err);
+    }
+  }
+
+  // Sort newest first
+  entries.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return entries;
+}
+
 export async function launchNewTerminal(
   nextAgentIdRef: { current: number },
   nextTerminalIndexRef: { current: number },
@@ -71,6 +186,7 @@ export async function launchNewTerminal(
   persistAgents: () => void,
   folderPath?: string,
   bypassPermissions?: boolean,
+  sessionId?: string,
 ): Promise<void> {
   const folders = vscode.workspace.workspaceFolders;
   // Use home directory as fallback cwd when no workspace is open (common on Linux/macOS).
@@ -85,16 +201,16 @@ export async function launchNewTerminal(
   });
   terminal.show();
 
-  const sessionId = crypto.randomUUID();
+  const resolvedSessionId = sessionId ?? crypto.randomUUID();
   const claudeCmd = bypassPermissions
-    ? `claude --session-id ${sessionId} --dangerously-skip-permissions`
-    : `claude --session-id ${sessionId}`;
+    ? `claude --session-id ${resolvedSessionId} --dangerously-skip-permissions`
+    : `claude --session-id ${resolvedSessionId}`;
   terminal.sendText(claudeCmd);
 
   const projectDir = getProjectDirPath(cwd);
 
   // Pre-register expected JSONL file so project scan won't treat it as a /clear file
-  const expectedFile = path.join(projectDir, `${sessionId}.jsonl`);
+  const expectedFile = path.join(projectDir, `${resolvedSessionId}.jsonl`);
   knownJsonlFiles.add(expectedFile);
 
   // Create agent immediately (before JSONL file exists)
@@ -147,50 +263,56 @@ export async function launchNewTerminal(
   // Poll for the specific JSONL file to appear
   let pollCount = 0;
   console.log(`[Pixel Agents] Agent ${id}: waiting for JSONL at ${agent.jsonlFile}`);
-  const pollTimer = setInterval(() => {
+  const pollTimer = setInterval(async () => {
     pollCount++;
     try {
-      if (fs.existsSync(agent.jsonlFile)) {
-        console.log(
-          `[Pixel Agents] Agent ${id}: found JSONL file ${path.basename(agent.jsonlFile)} (after ${pollCount}s)`,
-        );
-        clearInterval(pollTimer);
-        jsonlPollTimers.delete(id);
-        startFileWatching(
-          id,
-          agent.jsonlFile,
-          agents,
-          fileWatchers,
-          pollingTimers,
-          waitingTimers,
-          permissionTimers,
-          webview,
-        );
-        readNewLines(id, agents, waitingTimers, permissionTimers, webview);
-      } else if (pollCount === 10) {
-        // After 10s of polling, warn with path details to help diagnose path encoding mismatches
-        const dirExists = fs.existsSync(projectDir);
-        let dirContents = '';
-        if (dirExists) {
+      try {
+        await fsp.access(agent.jsonlFile);
+      } catch {
+        // File doesn't exist yet
+        if (pollCount === 10) {
+          // After 10s of polling, warn with path details to help diagnose path encoding mismatches
+          let dirContents = '';
           try {
-            const files = fs.readdirSync(projectDir).filter((f) => f.endsWith('.jsonl'));
-            dirContents =
-              files.length > 0
-                ? `Dir has ${files.length} JSONL file(s): ${files.slice(0, 3).join(', ')}${files.length > 3 ? '...' : ''}`
-                : 'Dir exists but has no JSONL files';
+            await fsp.access(projectDir);
+            try {
+              const dirFiles = (await fsp.readdir(projectDir)).filter((f) => f.endsWith('.jsonl'));
+              dirContents =
+                dirFiles.length > 0
+                  ? `Dir has ${dirFiles.length} JSONL file(s): ${dirFiles.slice(0, 3).join(', ')}${dirFiles.length > 3 ? '...' : ''}`
+                  : 'Dir exists but has no JSONL files';
+            } catch {
+              dirContents = 'Dir exists but unreadable';
+            }
           } catch {
-            dirContents = 'Dir exists but unreadable';
+            dirContents = 'Dir does not exist';
           }
-        } else {
-          dirContents = 'Dir does not exist';
+          console.warn(
+            `[Pixel Agents] Agent ${id}: JSONL file not found after 10s. ` +
+              `Expected: ${agent.jsonlFile}. ${dirContents}`,
+          );
         }
-        console.warn(
-          `[Pixel Agents] Agent ${id}: JSONL file not found after 10s. ` +
-            `Expected: ${agent.jsonlFile}. ${dirContents}`,
-        );
+        return;
       }
+      console.log(
+        `[Pixel Agents] Agent ${id}: found JSONL file ${path.basename(agent.jsonlFile)} (after ${pollCount}s)`,
+      );
+      clearInterval(pollTimer);
+      jsonlPollTimers.delete(id);
+      startFileWatching(
+        id,
+        agent.jsonlFile,
+        agents,
+        fileWatchers,
+        pollingTimers,
+        waitingTimers,
+        permissionTimers,
+        webview,
+      );
+      // Fire-and-forget initial read (async, errors handled internally)
+      readNewLines(id, agents, waitingTimers, permissionTimers, webview);
     } catch {
-      /* file may not exist yet */
+      /* unexpected error */
     }
   }, JSONL_POLL_INTERVAL_MS);
   jsonlPollTimers.set(id, pollTimer);
@@ -289,11 +411,7 @@ export function restoreAgents(
 
     if (isExternal) {
       // External agents — restore if JSONL file still exists on disk
-      try {
-        if (!fs.existsSync(p.jsonlFile)) continue;
-      } catch {
-        continue;
-      }
+      if (!fs.existsSync(p.jsonlFile)) continue;
     } else {
       // Terminal agents — find matching terminal by name
       terminal = liveTerminals.find((t) => t.name === p.terminalName);
@@ -358,25 +476,24 @@ export function restoreAgents(
         );
       } else {
         // Poll for the file to appear
-        const pollTimer = setInterval(() => {
+        const pollTimer = setInterval(async () => {
           try {
-            if (fs.existsSync(agent.jsonlFile)) {
-              console.log(`[Pixel Agents] Restored agent ${p.id}: found JSONL file`);
-              clearInterval(pollTimer);
-              jsonlPollTimers.delete(p.id);
-              const stat = fs.statSync(agent.jsonlFile);
-              agent.fileOffset = stat.size;
-              startFileWatching(
-                p.id,
-                agent.jsonlFile,
-                agents,
-                fileWatchers,
-                pollingTimers,
-                waitingTimers,
-                permissionTimers,
-                webview,
-              );
-            }
+            await fsp.access(agent.jsonlFile);
+            console.log(`[Pixel Agents] Restored agent ${p.id}: found JSONL file`);
+            clearInterval(pollTimer);
+            jsonlPollTimers.delete(p.id);
+            const fileStat = await fsp.stat(agent.jsonlFile);
+            agent.fileOffset = fileStat.size;
+            startFileWatching(
+              p.id,
+              agent.jsonlFile,
+              agents,
+              fileWatchers,
+              pollingTimers,
+              waitingTimers,
+              permissionTimers,
+              webview,
+            );
           } catch {
             /* file may not exist yet */
           }
